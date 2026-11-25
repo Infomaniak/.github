@@ -1,0 +1,8 @@
+{
+    "name": "sync-design-system",
+    "description": "Open a pull request when a design system update changes icons, tokens or modules used by the app",
+    "iconName": "octicon sync",
+    "categories": [
+        "dependency-management"
+    ]
+}
