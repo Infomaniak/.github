@@ -1,0 +1,8 @@
+{
+    "name": "Android: publish release",
+    "description": "Tag merged release/<tag> PRs, publish the tag to the Google Play internal track, create the Sentry and GitHub releases, announce on KChat",
+    "iconName": "octicon rocket",
+    "categories": [
+        "Android"
+    ]
+}
