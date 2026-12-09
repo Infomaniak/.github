@@ -1,0 +1,35 @@
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version part to bump (hotfix = same versionName, new build number)'
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - hotfix
+        default: patch
+      version:
+        description: 'Explicit versionName (x.y.z) instead of bumping. Leave empty to bump'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    uses: infomaniak/.github/.github/workflows/android-prepare-release.yml@<hash>
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      bump: ${{ inputs.bump }}
+      version: ${{ inputs.version }}
+      # require-changelog: false # only for apps without fastlane metadata
+      # tag-prefix: android- # only in a repository shared with iOS (tags/branches android-x.y.z)
+    secrets: inherit

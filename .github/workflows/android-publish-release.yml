@@ -1,0 +1,454 @@
+# Reusable workflow shared across Infomaniak Android apps, called from a thin
+# per-app `publish-release.yml` wrapper which must declare BOTH triggers
+# (see ANDROID-RELEASE-WORKFLOWS.md):
+#
+#   pull_request: closed (base: default branch)
+#     When a `release/<tag>` PR (opened by android-prepare-release.yml) is merged:
+#     checks the merge commit's versionName/versionCode match <tag>, creates the
+#     tag on the merge commit and dispatches the wrapper again ON THE TAG.
+#     No signing/Play secret is ever used by this event.
+#
+#   workflow_dispatch (run on a tag, "Use workflow from: Tags > <tag>")
+#     Publishes that tag: checks its versionName/versionCode match the tag, then
+#     from the `production` environment (required reviewers + deployment
+#     restricted to tags) builds and uploads the signed bundle to the Google Play
+#     internal track only. Then creates the Sentry release and the GitHub
+#     release, and announces the internal release on KChat. Can be re-run
+#     manually on any existing release tag.
+#
+# The CI never promotes: moving a release to open beta or production is done
+# manually in the Play Console.
+#
+# Publishing is done from a workflow_dispatch run on the tag (rather than from the
+# pull_request run) because environment deployment rules are evaluated against
+# GITHUB_REF, which is `refs/pull/<n>/merge` for pull_request events: dispatching
+# on the tag lets the `production` environment only allow tags.
+#
+# Secrets (`secrets: inherit` + `production` environment secrets) are read via the
+# `secrets` context, they are intentionally not declared under `workflow_call.secrets`
+# because the signing/Play ones only exist at the environment level.
+name: Publish Android release
+
+on:
+  workflow_call:
+    inputs:
+      tag-prefix:
+        description: 'Prefix of the release tags and release/<tag> branches, e.g. "android-" in a repository shared with iOS (tag android-2.0.6). Merged PRs from other release/* branches (e.g. release/ios-1.2.3) are ignored'
+        required: false
+        type: string
+        default: ''
+      app-name:
+        description: 'Human-readable app name used in the summary and KChat announcement (e.g. "Infomaniak Mail")'
+        required: true
+        type: string
+      dispatch-workflow:
+        description: 'File name of the calling wrapper workflow, dispatched on the new tag once the release PR is merged'
+        required: false
+        type: string
+        default: 'publish-release.yml'
+      gradle-file:
+        description: 'Path to the build.gradle.kts declaring versionName and versionCode'
+        required: false
+        type: string
+        default: 'app/build.gradle.kts'
+      app-module:
+        description: 'Gradle module of the application'
+        required: false
+        type: string
+        default: 'app'
+      variant:
+        description: 'Capitalized build variant to publish: runs ":<app-module>:publish<variant>Bundle" on the internal track'
+        required: false
+        type: string
+        default: 'StandardRelease'
+      runs-on:
+        description: 'JSON runs-on value for the publish job, e.g. ["self-hosted", "Android"] or {"group": "android-release", "labels": ["Android"]}'
+        required: false
+        type: string
+        default: '["self-hosted", "Android"]'
+      environment:
+        description: 'GitHub Environment holding the signing/Play secrets and the required reviewers'
+        required: false
+        type: string
+        default: 'production'
+      submodules:
+        description: 'actions/checkout "submodules" value'
+        required: false
+        type: string
+        default: 'recursive'
+      java-version:
+        description: 'Temurin JDK version to install. Leave empty to use the runner JDK'
+        required: false
+        type: string
+        default: ''
+      prepare-env-script:
+        description: 'Optional shell script run before the build (e.g. write env.properties). Only the secrets listed in "prepare-env-secrets" are exported to it as env vars'
+        required: false
+        type: string
+        default: ''
+      prepare-env-secrets:
+        description: 'Whitespace-separated secret names exported as env vars to "prepare-env-script" (e.g. "SENTRY_AUTH_TOKEN GENIUS_SCAN_KEY")'
+        required: false
+        type: string
+        default: ''
+      sensitive-files:
+        description: 'Newline-separated workspace paths written by "prepare-env-script" that must be deleted at the end of the job'
+        required: false
+        type: string
+        default: 'env.properties'
+      metadata-dir:
+        description: 'fastlane metadata directory, the en-US changelog of the release is included in the KChat announcement'
+        required: false
+        type: string
+        default: 'fastlane/metadata/android'
+      sentry-project:
+        description: 'Sentry project slug (e.g. "mail-android"). Leave empty to skip the Sentry release'
+        required: false
+        type: string
+        default: ''
+      kchat-app-emoji:
+        description: 'KChat emoji of the app in the announcement (e.g. ":ikmail:", ":drive:", ":swisstransfer:")'
+        required: false
+        type: string
+        default: ''
+      kchat-webhook-secret-name:
+        description: 'Name of the secret holding the KChat ~mobile incoming webhook URL. The announcement is not sent if it is empty'
+        required: false
+        type: string
+        default: 'KCHAT_MOBILE_WEBHOOK_URL'
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Create release tag
+    # Only release/<tag-prefix><digit>... branches (opened by android-prepare-release.yml):
+    # other release/* branches (e.g. release/ios-1.2.3 in a repo shared with iOS) skip this job.
+    # Expressions have no regex, hence one startsWith per digit.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.merged == true
+      && (
+      startsWith(github.event.pull_request.head.ref, format('release/{0}0', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}1', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}2', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}3', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}4', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}5', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}6', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}7', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}8', inputs.tag-prefix))
+      || startsWith(github.event.pull_request.head.ref, format('release/{0}9', inputs.tag-prefix))
+      )
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - name: Checkout merge commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Read version
+        id: version
+        uses: Infomaniak/.github/actions/android-bump-version@v2
+        with:
+          gradle-file: ${{ inputs.gradle-file }}
+          bump: none
+          tag-prefix: ${{ inputs.tag-prefix }}
+
+      - name: Check version matches release branch
+        id: check
+        env:
+          GRADLE_TAG: ${{ steps.version.outputs.current-tag }}
+        run: |
+          TAG="${HEAD_REF#release/}"
+          if [ "$TAG" != "$GRADLE_TAG" ]; then
+            echo "::error::branch $HEAD_REF does not match the merged versionName/versionCode (expected tag $GRADLE_TAG)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          EXISTING_SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)
+          if [ -z "$EXISTING_SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$MERGE_COMMIT_SHA" >/dev/null
+            echo "Created tag $TAG on $MERGE_COMMIT_SHA"
+          elif [ "$EXISTING_SHA" = "$MERGE_COMMIT_SHA" ]; then
+            echo "Tag $TAG already exists on $MERGE_COMMIT_SHA"
+          else
+            echo "::error::tag $TAG already exists on another commit ($EXISTING_SHA)"
+            exit 1
+          fi
+
+      - name: Dispatch publication on the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+          DISPATCH_WORKFLOW: ${{ inputs.dispatch-workflow }}
+        run: |
+          gh workflow run "$DISPATCH_WORKFLOW" --ref "$TAG" --repo "$GITHUB_REPOSITORY"
+          {
+            echo "### :label: Tag \`$TAG\` created"
+            echo "Publication dispatched: https://github.com/$GITHUB_REPOSITORY/actions/workflows/$DISPATCH_WORKFLOW"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify release tag
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ github.ref_name }}
+      version: ${{ steps.check.outputs.version }}
+      version-name: ${{ steps.version.outputs.current-version-name }}
+      version-code: ${{ steps.version.outputs.current-version-code }}
+    steps:
+      - name: Check the workflow runs on a tag
+        if: github.ref_type != 'tag'
+        run: |
+          echo "::error::publication must be dispatched on a release tag (\"Use workflow from\" > Tags), not on $GITHUB_REF"
+          exit 1
+
+      - name: Checkout tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Read version
+        id: version
+        uses: Infomaniak/.github/actions/android-bump-version@v2
+        with:
+          gradle-file: ${{ inputs.gradle-file }}
+          bump: none
+          tag-prefix: ${{ inputs.tag-prefix }}
+
+      - name: Check version matches tag
+        id: check
+        env:
+          GRADLE_TAG: ${{ steps.version.outputs.current-tag }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "$GRADLE_TAG" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match its versionName/versionCode (expected tag $GRADLE_TAG)"
+            exit 1
+          fi
+          echo "version=${GITHUB_REF_NAME#"$TAG_PREFIX"}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to Google Play
+    needs: verify
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    concurrency:
+      group: android-publish-release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.ref }}
+          submodules: ${{ inputs.submodules }}
+          persist-credentials: false
+
+      - name: Setup Java
+        if: inputs.java-version != ''
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+        with:
+          # Self-hosted runner: rely on the persistent local ~/.gradle instead of the actions/cache round-trip.
+          cache-disabled: true
+
+      - name: Prepare environment
+        if: inputs.prepare-env-script != ''
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          EXPOSED_SECRETS: ${{ inputs.prepare-env-secrets }}
+          PREPARE_ENV_SCRIPT: ${{ inputs.prepare-env-script }}
+        run: |
+          set -euo pipefail
+          for NAME in $EXPOSED_SECRETS; do
+            if [[ ! "$NAME" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "::error::invalid secret name '$NAME' in prepare-env-secrets"
+              exit 1
+            fi
+            if ! VALUE=$(jq -er --arg name "$NAME" '.[$name] // empty' <<< "$SECRETS_JSON"); then
+              echo "::error::secret $NAME (listed in prepare-env-secrets) is not available"
+              exit 1
+            fi
+            export "$NAME=$VALUE"
+          done
+          unset SECRETS_JSON VALUE
+          bash -euo pipefail -c "$PREPARE_ENV_SCRIPT"
+
+      - name: Decode signing and Play credentials
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          for NAME in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD PLAY_SERVICE_ACCOUNT_JSON; do
+            if [ -z "${!NAME}" ]; then
+              MISSING="$MISSING $NAME"
+            fi
+          done
+          if [ -n "$MISSING" ]; then
+            echo "::error::missing secrets in the '$ENVIRONMENT' environment:$MISSING"
+            exit 1
+          fi
+          RELEASE_SECRETS_DIR="$RUNNER_TEMP/android-release-secrets"
+          umask 077
+          mkdir -p "$RELEASE_SECRETS_DIR"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RELEASE_SECRETS_DIR/release.keystore"
+          printf '%s' "$PLAY_SERVICE_ACCOUNT_JSON" > "$RELEASE_SECRETS_DIR/play-service-account.json"
+          chmod 600 "$RELEASE_SECRETS_DIR/release.keystore" "$RELEASE_SECRETS_DIR/play-service-account.json"
+          {
+            echo "INFOMANIAK_KEYSTORE_FILE=$RELEASE_SECRETS_DIR/release.keystore"
+            echo "PLAY_SERVICE_ACCOUNT_JSON_FILE=$RELEASE_SECRETS_DIR/play-service-account.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and publish bundle to the internal track
+        env:
+          PUBLISH_TASK: ':${{ inputs.app-module }}:publish${{ inputs.variant }}Bundle'
+          INFOMANIAK_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          INFOMANIAK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          INFOMANIAK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        # --no-daemon: don't leave a daemon holding the signing env vars alive on the shared runner.
+        # The track is hardcoded on purpose: the CI only publishes to internal testing,
+        # open beta and production are released manually from the Play Console.
+        run: |
+          set -euo pipefail
+          ./gradlew "$PUBLISH_TASK" --track internal --release-status completed --no-daemon
+
+      - name: Write summary
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+          VERSION_NAME: ${{ needs.verify.outputs.version-name }}
+          VERSION_CODE: ${{ needs.verify.outputs.version-code }}
+        run: |
+          {
+            echo "### :rocket: $APP_NAME \`$TAG\` published to Google Play"
+            echo
+            echo "| versionName | versionCode | Track | Commit |"
+            echo "|---|---|---|---|"
+            echo "| \`$VERSION_NAME\` | \`$VERSION_CODE\` | internal | \`$GITHUB_SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete sensitive files
+        if: always()
+        env:
+          SENSITIVE_FILES: ${{ inputs.sensitive-files }}
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/android-release-secrets"
+          while IFS= read -r FILE; do
+            if [ -n "$FILE" ]; then
+              rm -rf -- "${GITHUB_WORKSPACE:?}/$FILE"
+            fi
+          done <<< "$SENSITIVE_FILES"
+
+  sentry:
+    name: Create Sentry release
+    needs: [ verify, publish ]
+    if: inputs.sentry-project != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create Sentry release
+        uses: getsentry/action-release@2e505a70ff06dac263413242aa3617fec90134e5 # v3.9.1
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ inputs.sentry-project }}
+          SENTRY_URL: ${{ secrets.SENTRY_URL }}
+        with:
+          environment: production
+          version: ${{ needs.verify.outputs.version }}
+
+  github-release:
+    name: Create GitHub release
+    needs: [ verify, publish ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      url: ${{ steps.release.outputs.url }}
+    steps:
+      - name: Create GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists"
+          else
+            # With a tag prefix (repository shared with iOS), don't take the repository "Latest" badge.
+            LATEST=true
+            if [ -n "$TAG_PREFIX" ]; then
+              LATEST=false
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes --latest="$LATEST"
+          fi
+          URL=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "### :package: GitHub release: $URL" >> "$GITHUB_STEP_SUMMARY"
+
+  announce:
+    name: Announce on KChat
+    needs: [ verify, github-release ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout changelogs
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.ref }}
+          sparse-checkout: ${{ inputs.metadata-dir }}
+          persist-credentials: false
+
+      - name: Announce on KChat
+        uses: Infomaniak/.github/actions/android-release-changelog@v2
+        with:
+          command: announce
+          metadata-dir: ${{ inputs.metadata-dir }}
+          version-code: ${{ needs.verify.outputs.version-code }}
+          app-name: ${{ inputs.app-name }}
+          emoji: ${{ inputs.kchat-app-emoji }}
+          version: ${{ needs.verify.outputs.version }}
+          release-url: ${{ needs.github-release.outputs.url }}
+          webhook-url: ${{ secrets[inputs.kchat-webhook-secret-name] }}
