@@ -1,0 +1,66 @@
+name: Sync Design System
+
+# Opens a "design-system/x.y.z" pull request updating the Infomaniak design system dependency of the
+# calling app (ios-design-system through SwiftPM, android-design-system through the Gradle version
+# catalog) to its latest stable version, but only when that version changes something the app uses:
+# an icon or a token it references, or the code of a design system module it imports (iOS) or depends
+# on (Android). Changed tokens are found in the diff between both versions and followed through the
+# tokens referencing them, so changing a primitive (a color, a spacing…) counts for every token
+# built on it.
+# Updates that don't touch anything the app uses are skipped, so no pull request is opened.
+# Older "design-system/x.y.z" pull requests are closed once superseded.
+#
+# Pull requests opened with the default GITHUB_TOKEN don't trigger the app's workflows: pass a bot
+# token as the "token" secret to get CI running on them.
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: 'App platform: ios or android.'
+        required: true
+        type: string
+      version-file:
+        description: 'iOS: Package.swift declaring ios-design-system (default: Tuist/Package.swift). Android: version catalog (default: gradle/libs.versions.toml).'
+        required: false
+        type: string
+        default: ''
+      version-key:
+        description: 'Android only: version catalog entry of the design system.'
+        required: false
+        type: string
+        default: 'designsystem'
+      dry-run:
+        description: 'Print the decision and the update without pushing anything.'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      token:
+        description: 'Token used to push the branch and open the pull request (default: GITHUB_TOKEN).'
+        required: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    concurrency:
+      group: sync-design-system-${{ github.repository }}
+      cancel-in-progress: false
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6.0.3
+
+      - name: Sync design system
+        uses: Infomaniak/.github/actions/sync-design-system@v2
+        with:
+          platform: ${{ inputs.platform }}
+          token: ${{ secrets.token || github.token }}
+          version-file: ${{ inputs.version-file }}
+          version-key: ${{ inputs.version-key }}
+          dry-run: ${{ inputs.dry-run }}
