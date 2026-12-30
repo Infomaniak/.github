@@ -1,0 +1,218 @@
+# Reusable workflow shared across Infomaniak Android apps, called from a thin
+# per-app `prepare-release.yml` wrapper (`workflow_dispatch` trigger, see
+# ANDROID-RELEASE-WORKFLOWS.md). It:
+#   1. Bumps `versionName` / `versionCode` in the app's build.gradle.kts
+#      (see actions/android-bump-version for the versionCode format and bump rules).
+#   2. Checks the Play Store changelogs (en-US + fr) of the new versionCode exist.
+#   3. Commits the bump on a `release/<tag>` branch and opens a PR to the base branch.
+# Merging that PR is what tags and publishes the release (see android-publish-release.yml).
+# Nothing here touches signing/Play secrets, and the base branch protection is never bypassed.
+name: Prepare Android release
+
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: 'Version part to bump: patch, minor, major, or hotfix (same versionName, build number + 1, tag suffixed with -<build>)'
+        required: true
+        type: string
+      version:
+        description: 'Explicit versionName (x.y.z) to release instead of bumping. Not allowed with hotfix'
+        required: false
+        type: string
+        default: ''
+      gradle-file:
+        description: 'Path to the build.gradle.kts declaring versionName and versionCode'
+        required: false
+        type: string
+        default: 'app/build.gradle.kts'
+      require-changelog:
+        description: 'Require "<metadata-dir>/<locale>/changelogs/<versionCode>.txt" for every "changelog-locales" (disable for apps without fastlane metadata)'
+        required: false
+        type: boolean
+        default: true
+      metadata-dir:
+        description: 'fastlane metadata directory holding the Play Store changelogs'
+        required: false
+        type: string
+        default: 'fastlane/metadata/android'
+      changelog-locales:
+        description: 'Whitespace-separated locales that must have a changelog'
+        required: false
+        type: string
+        default: 'en-US fr'
+      tag-prefix:
+        description: 'Prefix of the release tags and release/<tag> branches, e.g. "android-" in a repository shared with iOS (tag android-2.0.6)'
+        required: false
+        type: string
+        default: ''
+      base-branch:
+        description: 'Branch the release is cut from and the PR targets. Defaults to the repository default branch'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      tag:
+        description: 'Release tag (<tag-prefix><versionName> or <tag-prefix><versionName>-<build>)'
+        value: ${{ jobs.prepare.outputs.tag }}
+      pr-url:
+        description: 'URL of the opened release PR'
+        value: ${{ jobs.prepare.outputs.pr-url }}
+    secrets:
+      RELEASE_PR_TOKEN:
+        description: 'Optional: bot/GitHub App token used to push the release branch and open the PR, so that the PR checks run (pushes and PRs made with GITHUB_TOKEN do not trigger workflows)'
+        required: false
+      BOT_MOBILE_GPG_PRIVATE_KEY:
+        description: 'Optional: GPG key used to sign the release commit (required if the base branch enforces signed commits)'
+        required: false
+      BOT_MOBILE_GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-prepare-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Bump version and open release PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      pr-url: ${{ steps.pr.outputs.url }}
+    env:
+      BASE_BRANCH: ${{ inputs.base-branch || github.event.repository.default_branch }}
+      GRADLE_FILE: ${{ inputs.gradle-file }}
+    steps:
+      - name: Validate inputs
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$BUMP" in
+            patch|minor|major|hotfix) ;;
+            *) echo "::error::bump must be one of patch, minor, major or hotfix (got '$BUMP')"; exit 1 ;;
+          esac
+          if [ -n "$VERSION" ] && [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be in x.y.z format (got '$VERSION')"
+            exit 1
+          fi
+          if [ -z "$BASE_BRANCH" ]; then
+            echo "::error::could not resolve the base branch, please set the base-branch input"
+            exit 1
+          fi
+
+      - name: Checkout the code
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          token: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Bump version
+        id: bump
+        uses: Infomaniak/.github/actions/android-bump-version@v2
+        with:
+          gradle-file: ${{ inputs.gradle-file }}
+          bump: ${{ inputs.bump }}
+          version: ${{ inputs.version }}
+          tag-prefix: ${{ inputs.tag-prefix }}
+          write: 'true'
+
+      - name: Check release does not already exist
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::tag $TAG already exists"
+            exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "refs/heads/release/$TAG" >/dev/null 2>&1; then
+            echo "::error::branch release/$TAG already exists (delete it or merge/close its PR first)"
+            exit 1
+          fi
+
+      - name: Check changelogs exist
+        if: inputs.require-changelog
+        id: changelog
+        uses: Infomaniak/.github/actions/android-release-changelog@v2
+        with:
+          command: check
+          metadata-dir: ${{ inputs.metadata-dir }}
+          version-code: ${{ steps.bump.outputs.version-code }}
+          locales: ${{ inputs.changelog-locales }}
+
+      - name: Check commit signing key
+        id: gpg
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.BOT_MOBILE_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::BOT_MOBILE_GPG_PRIVATE_KEY is not available, the release commit will not be signed"
+          fi
+
+      - name: Import bot's GPG key for signing commits
+        if: steps.gpg.outputs.available == 'true'
+        uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec # v6.3.0
+        with:
+          gpg_private_key: ${{ secrets.BOT_MOBILE_GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.BOT_MOBILE_GPG_PASSPHRASE }}
+          git_config_global: true
+          git_user_signingkey: true
+          git_commit_gpgsign: true
+
+      - name: Commit and push release branch
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          BRANCH="release/$TAG"
+          git config user.name "dev-mobile-bot"
+          git config user.email "mobile+github-bot@infomaniak-dev.ch"
+          git checkout -b "$BRANCH"
+          git add "$GRADLE_FILE"
+          git diff --cached
+          git commit -m "chore(Version): $TAG"
+          git push origin "$BRANCH"
+
+      - name: Open release PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
+          CURRENT_NAME: ${{ steps.bump.outputs.current-version-name }}
+          CURRENT_CODE: ${{ steps.bump.outputs.current-version-code }}
+          VERSION_NAME: ${{ steps.bump.outputs.version-name }}
+          VERSION_CODE: ${{ steps.bump.outputs.version-code }}
+          CHANGELOGS: ${{ steps.changelog.outputs.files }}
+        run: |
+          {
+            echo "Release \`$TAG\` (requested by @$GITHUB_ACTOR)."
+            echo
+            echo "| | Before | After |"
+            echo "|---|---|---|"
+            echo "| versionName | \`$CURRENT_NAME\` | \`$VERSION_NAME\` |"
+            echo "| versionCode | \`$CURRENT_CODE\` | \`$VERSION_CODE\` |"
+            echo
+            if [ -n "$CHANGELOGS" ]; then
+              echo "Changelogs:"
+              while IFS= read -r LINE; do
+                echo "- ${LINE%%=*}: \`${LINE#*=}\`"
+              done <<< "$CHANGELOGS"
+              echo
+            fi
+            echo "Merging this PR creates the \`$TAG\` tag and starts the publication (Play Store internal testing, Sentry, GitHub release), which still requires an approval on the \`production\` environment."
+          } > "$RUNNER_TEMP/release-pr-body.md"
+          URL=$(gh pr create \
+            --title "chore(Version): $TAG" \
+            --body-file "$RUNNER_TEMP/release-pr-body.md" \
+            --head "release/$TAG" \
+            --base "$BASE_BRANCH" \
+            --repo "$GITHUB_REPOSITORY")
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "### :rocket: Release PR for \`$TAG\` opened: $URL" >> "$GITHUB_STEP_SUMMARY"

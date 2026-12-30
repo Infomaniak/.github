@@ -1,0 +1,8 @@
+{
+    "name": "Android: prepare release",
+    "description": "Bump versionName/versionCode and open the release/<tag> PR",
+    "iconName": "octicon rocket",
+    "categories": [
+        "Android"
+    ]
+}

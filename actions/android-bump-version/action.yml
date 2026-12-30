@@ -1,0 +1,73 @@
+name: Android bump version
+description: >
+  Reads the versionName / versionCode of an Android app build.gradle.kts and
+  computes (optionally writes) the next release version. See bump-version.sh
+  for the versionCode format and the bump rules.
+
+inputs:
+  gradle-file:
+    description: 'Path to the build.gradle.kts declaring versionName and versionCode'
+    required: false
+    default: 'app/build.gradle.kts'
+  bump:
+    description: 'patch, minor, major, hotfix or none (read-only)'
+    required: true
+  version:
+    description: 'Explicit versionName (x.y.z) to release instead of bumping. Not allowed with hotfix'
+    required: false
+    default: ''
+  tag-prefix:
+    description: 'Prefix of the release tags (e.g. "android-" in a repository shared with iOS)'
+    required: false
+    default: ''
+  write:
+    description: 'Whether to write the new versionName/versionCode to the gradle file'
+    required: false
+    default: 'false'
+
+outputs:
+  current-version-name:
+    description: 'versionName before bumping'
+    value: ${{ steps.bump.outputs.current-version-name }}
+  current-version-code:
+    description: 'versionCode literal before bumping (e.g. 1_34_004_01)'
+    value: ${{ steps.bump.outputs.current-version-code }}
+  current-tag:
+    description: 'Release tag matching the current versionName/versionCode'
+    value: ${{ steps.bump.outputs.current-tag }}
+  version-name:
+    description: 'New versionName'
+    value: ${{ steps.bump.outputs.version-name }}
+  version-code:
+    description: 'New versionCode literal (e.g. 1_34_005_01)'
+    value: ${{ steps.bump.outputs.version-code }}
+  version-code-digits:
+    description: 'New versionCode without underscores (e.g. 13400501)'
+    value: ${{ steps.bump.outputs.version-code-digits }}
+  tag:
+    description: 'New release tag (<tag-prefix><versionName>, or <tag-prefix><versionName>-<build> for hotfixes)'
+    value: ${{ steps.bump.outputs.tag }}
+
+runs:
+  using: composite
+  steps:
+    - id: bump
+      shell: bash
+      env:
+        GRADLE_FILE: ${{ inputs.gradle-file }}
+        BUMP: ${{ inputs.bump }}
+        VERSION: ${{ inputs.version }}
+        WRITE: ${{ inputs.write }}
+        TAG_PREFIX: ${{ inputs.tag-prefix }}
+      run: |
+        set -euo pipefail
+        args=(--gradle-file "$GRADLE_FILE" --bump "$BUMP" --tag-prefix "$TAG_PREFIX")
+        if [ -n "$VERSION" ]; then
+          args+=(--version "$VERSION")
+        fi
+        if [ "$WRITE" = "true" ]; then
+          args+=(--write)
+        fi
+        OUTPUT=$("$GITHUB_ACTION_PATH/bump-version.sh" "${args[@]}")
+        echo "$OUTPUT"
+        echo "$OUTPUT" >> "$GITHUB_OUTPUT"

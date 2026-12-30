@@ -1,0 +1,30 @@
+# Must be named publish-release.yml (or set "dispatch-workflow" accordingly):
+# once a release/* PR is merged, the tag job dispatches this same file on the new tag.
+name: Publish release
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - $default-branch
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: infomaniak/.github/.github/workflows/android-publish-release.yml@<hash>
+    permissions:
+      contents: write
+      actions: write
+    with:
+      app-name: 'Infomaniak App'
+      kchat-app-emoji: ':app:'
+      sentry-project: 'app-android'
+      prepare-env-secrets: SENTRY_AUTH_TOKEN
+      prepare-env-script: |
+        echo "sentryAuthToken=$SENTRY_AUTH_TOKEN" > env.properties
+      # tag-prefix: android- # only in a repository shared with iOS (tags/branches android-x.y.z)
+    secrets: inherit

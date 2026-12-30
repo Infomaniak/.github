@@ -1,0 +1,103 @@
+name: Android release changelog
+description: >
+  Play Store changelog helpers for the Android release workflows (see changelog.sh):
+  "check" checks the fastlane changelogs of a versionCode exist for every locale,
+  "announce" posts the KChat internal testing release announcement (with the en-US changelog).
+
+inputs:
+  command:
+    description: 'check or announce'
+    required: true
+  metadata-dir:
+    description: 'fastlane metadata directory containing <locale>/changelogs/<versionCode>.txt'
+    required: false
+    default: 'fastlane/metadata/android'
+  version-code:
+    description: 'versionCode, with or without underscores (check, and announce to include the en-US changelog)'
+    required: false
+    default: ''
+  locales:
+    description: '[check] Whitespace-separated locales that must have a changelog'
+    required: false
+    default: 'en-US fr'
+  app-name:
+    description: '[announce] App name, e.g. "Infomaniak Mail"'
+    required: false
+    default: ''
+  emoji:
+    description: '[announce] KChat app emoji, e.g. ":ikmail:"'
+    required: false
+    default: ''
+  version:
+    description: '[announce] Released version (tag)'
+    required: false
+    default: ''
+  release-url:
+    description: '[announce] GitHub release URL'
+    required: false
+    default: ''
+  webhook-url:
+    description: '[announce] KChat incoming webhook URL. The announcement is only printed if empty'
+    required: false
+    default: ''
+
+outputs:
+  files:
+    description: '[check] Found changelogs, one "<locale>=<path>" per line'
+    value: ${{ steps.check.outputs.files }}
+
+runs:
+  using: composite
+  steps:
+    - id: check
+      if: inputs.command == 'check'
+      shell: bash
+      env:
+        METADATA_DIR: ${{ inputs.metadata-dir }}
+        VERSION_CODE: ${{ inputs.version-code }}
+        LOCALES: ${{ inputs.locales }}
+      run: |
+        set -uo pipefail
+        OUTPUT=$("$GITHUB_ACTION_PATH/changelog.sh" check --metadata-dir "$METADATA_DIR" --version-code "$VERSION_CODE" --locales "$LOCALES" 2> "$RUNNER_TEMP/changelog-errors")
+        STATUS=$?
+        echo "$OUTPUT"
+        while IFS= read -r ERROR; do
+          echo "::error::${ERROR#error: }"
+        done < "$RUNNER_TEMP/changelog-errors"
+        rm -f "$RUNNER_TEMP/changelog-errors"
+        if [ "$STATUS" -eq 2 ]; then
+          echo "::error::No fastlane metadata in '$METADATA_DIR': add the changelogs there, or set 'require-changelog: false' if this app has no Play Store changelogs"
+        fi
+        {
+          echo "files<<CHANGELOG_FILES_EOF"
+          echo "$OUTPUT"
+          echo "CHANGELOG_FILES_EOF"
+        } >> "$GITHUB_OUTPUT"
+        exit "$STATUS"
+
+    - if: inputs.command == 'announce'
+      shell: bash
+      env:
+        METADATA_DIR: ${{ inputs.metadata-dir }}
+        VERSION_CODE: ${{ inputs.version-code }}
+        APP_NAME: ${{ inputs.app-name }}
+        EMOJI: ${{ inputs.emoji }}
+        VERSION: ${{ inputs.version }}
+        RELEASE_URL: ${{ inputs.release-url }}
+        WEBHOOK_URL: ${{ inputs.webhook-url }}
+      run: |
+        set -euo pipefail
+        SCRIPT="$GITHUB_ACTION_PATH/changelog.sh"
+        CHANGELOG_FILE=""
+        if [ -n "$VERSION_CODE" ] && FOUND=$("$SCRIPT" check --metadata-dir "$METADATA_DIR" --version-code "$VERSION_CODE" --locales en-US 2>/dev/null); then
+          CHANGELOG_FILE="${FOUND#en-US=}"
+        fi
+        TEXT=$("$SCRIPT" announcement --app-name "$APP_NAME" --emoji "$EMOJI" --version "$VERSION" \
+          --release-url "$RELEASE_URL" --changelog-file "$CHANGELOG_FILE")
+        echo "$TEXT"
+        if [ -z "$WEBHOOK_URL" ]; then
+          echo "::notice::No KChat webhook configured, the announcement was not sent"
+          exit 0
+        fi
+        jq -n --arg text "$TEXT" '{text: $text}' \
+          | curl -sSf -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" --data-binary @-
